@@ -10,7 +10,7 @@ from telemetry import MqttPublisher
 log = logging.getLogger(__name__)
 
 # Client → companion command types
-_CMD_SYNC_NEXT = 10  # SYNC_NEXT_MESSAGE — triggers stored-message replay
+_CMD_SYNC_NEXT = 10  # SYNC_NEXT_MESSAGE — asks for one waiting message
 _CMD_GET_CHANNEL = 0x1F  # GET_CHANNEL — request channel name/PSK
 _CMD_TELEMETRY_REQ = 0x27  # CMD_SEND_TELEMETRY_REQ — request repeater telemetry
 
@@ -47,6 +47,11 @@ class MeshCoreMux:
         self._telemetry_csv = telemetry_csv
         self._mqtt_publisher = mqtt_publisher
         self._clients: set[asyncio.StreamWriter] = set()
+        # Stored packets written to each connection but not yet confirmed.
+        self._pending: dict[asyncio.StreamWriter, set[int]] = {}
+        # Keeps "store + write to clients" atomic with respect to replay, so a
+        # message cannot reach one client both live and from the store.
+        self._store_lock: asyncio.Lock = asyncio.Lock()
         self._write_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=queue_depth)
         self._companion_ready: asyncio.Event = asyncio.Event()
         self._telemetry_received: asyncio.Event = asyncio.Event()
@@ -142,8 +147,9 @@ class MeshCoreMux:
                 self._log_channel_info(frame)
                 continue  # consumed by mux; not a live message for clients
             if self._store and len(frame) >= 4 and frame[3] in STORABLE_TYPES:
-                await self._store.store(frame[3], frame)
-            await self._broadcast(frame)
+                await self._store_and_broadcast(frame)
+            else:
+                await self._broadcast(frame)
 
     async def _companion_write_loop(self, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -162,16 +168,16 @@ class MeshCoreMux:
         client_ip = addr[0]
         log.info("client connected: %s", addr)
         self._clients.add(writer)
-        synced = False
+        self._pending[writer] = set()
         try:
             while True:
                 frame = await read_frame(reader, CLIENT_START)
                 log.debug("client %s → companion: %d bytes", addr, len(frame))
 
-                if self._store and len(frame) >= 4 and not synced:
-                    if frame[3] == _CMD_SYNC_NEXT:
-                        await self._replay_to_client(writer, client_ip)
-                        synced = True
+                if self._store and await self._serve_from_store(
+                    frame, writer, client_ip
+                ):
+                    continue  # answered locally; the companion must not see it
 
                 if self._write_queue.full():
                     try:
@@ -184,31 +190,75 @@ class MeshCoreMux:
             log.info("client disconnected: %s (%s)", addr, exc)
         finally:
             self._clients.discard(writer)
+            self._pending.pop(writer, None)
             writer.close()
 
-    async def _replay_to_client(
-        self, writer: asyncio.StreamWriter, client_ip: str
-    ) -> None:
-        frames = await self._store.load_since(client_ip)  # type: ignore[union-attr]
-        if not frames:
-            log.info("store: no missed messages for %s", client_ip)
-            return
-        log.info("store: replaying %d message(s) to %s", len(frames), client_ip)
-        for frame in frames:
-            writer.write(frame)
+    async def _serve_from_store(
+        self, frame: bytes, writer: asyncio.StreamWriter, client_ip: str
+    ) -> bool:
+        """
+        Confirm earlier deliveries and answer SYNC_NEXT_MESSAGE from the store.
+
+        Returns True if a stored message was sent, in which case the request must
+        not be forwarded. One request gets one message, as the protocol expects.
+
+        A successful socket write does not prove reception: a client that lost
+        its network looks connected for a while. Messages therefore only count
+        as delivered once the same connection sends another frame. Anything
+        unconfirmed at disconnect is offered again on the next connection.
+        """
+        pending = self._pending[writer]
+        is_sync = len(frame) >= 4 and frame[3] == _CMD_SYNC_NEXT
+        if not pending and not is_sync:
+            return False
+        async with self._store_lock:
+            try:
+                if pending:
+                    await self._store.mark_delivered(client_ip, pending)  # type: ignore[union-attr]
+                    pending.clear()
+                if not is_sync:
+                    return False
+                message = await self._store.next_undelivered(client_ip)  # type: ignore[union-attr]
+            except Exception:
+                log.exception("store: lookup failed; forwarding request to companion")
+                return False
+            if message is None:
+                return False
+            packet_id, data = message
+            writer.write(data)
+            pending.add(packet_id)
+        log.debug("store: replayed packet %d to %s", packet_id, client_ip)
         await writer.drain()
-        await self._store.update_client(client_ip)  # type: ignore[union-attr]
+        return True
 
     # ------------------------------------------------------------------
     # Broadcast to all clients in parallel
     # ------------------------------------------------------------------
 
     async def _broadcast(self, frame: bytes) -> None:
-        if not self._clients:
-            return
+        await self._drain_clients(self._write_to_clients(frame))
+
+    async def _store_and_broadcast(self, frame: bytes) -> None:
+        async with self._store_lock:
+            packet_id = None
+            try:
+                packet_id = await self._store.store(frame[3], frame)  # type: ignore[union-attr]
+            except Exception:
+                log.exception("store: write failed; forwarding message live only")
+            writers = self._write_to_clients(frame)
+            if packet_id is not None:
+                for w in writers:
+                    self._pending[w].add(packet_id)
+        # Drain outside the lock so a slow client cannot hold up the store.
+        await self._drain_clients(writers)
+
+    def _write_to_clients(self, frame: bytes) -> list[asyncio.StreamWriter]:
         writers = list(self._clients)
         for w in writers:
             w.write(frame)
+        return writers
+
+    async def _drain_clients(self, writers: list[asyncio.StreamWriter]) -> None:
         results = await asyncio.gather(
             *[w.drain() for w in writers], return_exceptions=True
         )
