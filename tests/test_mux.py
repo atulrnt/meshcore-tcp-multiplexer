@@ -1,6 +1,7 @@
 import asyncio
 import os
 import socket
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -24,6 +25,9 @@ def _companion_frame(packet_type: int, body: bytes = b"") -> bytes:
 def _client_frame(cmd: int, body: bytes = b"") -> bytes:
     payload = bytes([cmd]) + body
     return bytes([CLIENT_START]) + len(payload).to_bytes(2, "little") + payload
+
+
+SYNC = _client_frame(10)  # SYNC_NEXT_MESSAGE
 
 
 def _make_mux(**kwargs) -> MeshCoreMux:
@@ -604,58 +608,162 @@ class TestMuxStoreAndForward(unittest.IsolatedAsyncioTestCase):
         except FileNotFoundError:
             pass
 
-    async def test_storable_messages_persisted(self):
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.listen_port)
-        try:
-            frame = _companion_frame(7, b"persist me")
+    async def _wait_until(self, condition) -> None:
+        async def poll():
+            while not condition():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(poll(), timeout=2.0)
+
+    async def _connect(self, ip: str = "127.0.0.1"):
+        expected = len(self.mux._clients) + 1
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.listen_port, local_addr=(ip, 0)
+        )
+        self.addCleanup(writer.close)
+        await self._wait_until(lambda: len(self.mux._clients) == expected)
+        return reader, writer
+
+    async def _disconnect(self, writer) -> None:
+        expected = len(self.mux._clients) - 1
+        writer.close()
+        await self._wait_until(lambda: len(self.mux._clients) == expected)
+
+    async def _receive(self, reader) -> bytes:
+        return await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=2.0)
+
+    async def _assert_silent(self, reader) -> None:
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=0.2)
+
+    async def _sync_reaches_companion(self, writer) -> None:
+        """Send SYNC_NEXT_MESSAGE; it is only forwarded with an empty backlog."""
+        expected = self.companion.received_frames + [SYNC]
+        writer.write(SYNC)
+        await self._wait_until(lambda: self.companion.received_frames == expected)
+
+    async def test_live_message_is_persisted(self):
+        reader, _ = await self._connect()
+        frame = _companion_frame(7, b"persist me")
+        await self.companion.send(frame)
+        self.assertEqual(await self._receive(reader), frame)
+        self.assertEqual((await self.store.next_undelivered("other"))[1], frame)
+
+    async def test_one_stored_message_per_request(self):
+        messages = [_companion_frame(7, f"missed {i}".encode()) for i in range(3)]
+        for message in messages:
+            await self.store.store(7, message)
+
+        reader, writer = await self._connect()
+        for message in messages:
+            writer.write(SYNC)
+            self.assertEqual(await self._receive(reader), message)
+            await self._assert_silent(reader)
+        # Requests answered from the store must not also pop the radio's queue.
+        self.assertEqual(self.companion.received_frames, [])
+        await self._sync_reaches_companion(writer)
+
+    async def test_live_message_not_replayed_after_reconnect(self):
+        reader, writer = await self._connect()
+        frame = _companion_frame(17, b"live")
+        await self.companion.send(frame)
+        await self._receive(reader)
+        await self._sync_reaches_companion(writer)  # confirms reception
+        await self._disconnect(writer)
+
+        reader, writer = await self._connect()
+        await self._sync_reaches_companion(writer)
+        await self._assert_silent(reader)
+
+    async def test_unconfirmed_message_replayed_after_reconnect(self):
+        _, writer = await self._connect()
+        frame = _companion_frame(17, b"lost in transit")
+        await self.companion.send(frame)
+        await self._wait_until(lambda: any(self.mux._pending.values()))
+        await self._disconnect(writer)
+        self.assertEqual(self.mux._pending, {})
+
+        reader, writer = await self._connect()
+        writer.write(SYNC)
+        self.assertEqual(await self._receive(reader), frame)
+
+    async def test_any_client_frame_confirms_reception(self):
+        reader, writer = await self._connect()
+        await self.companion.send(_companion_frame(8, b"live"))
+        await self._receive(reader)
+        writer.write(_client_frame(22))
+        await self._wait_until(lambda: len(self.companion.received_frames) == 1)
+        self.assertIsNone(await self.store.next_undelivered("127.0.0.1"))
+
+    async def test_live_message_does_not_hide_backlog(self):
+        missed = _companion_frame(7, b"missed")
+        live = _companion_frame(7, b"live")
+        await self.store.store(7, missed)
+
+        reader, writer = await self._connect()
+        await self.companion.send(live)
+        self.assertEqual(await self._receive(reader), live)
+        writer.write(SYNC)
+        self.assertEqual(await self._receive(reader), missed)
+        await self._sync_reaches_companion(writer)
+
+    async def test_absent_client_catches_up_on_message_read_by_another(self):
+        reader_a, writer_a = await self._connect("127.0.0.1")
+        frame = _companion_frame(16, b"read by A only")
+        await self.companion.send(frame)
+        await self._receive(reader_a)
+        await self._sync_reaches_companion(writer_a)
+
+        reader_b, writer_b = await self._connect("127.0.0.2")
+        writer_b.write(SYNC)
+        self.assertEqual(await self._receive(reader_b), frame)
+        await self._assert_silent(reader_a)
+
+    async def test_message_not_sent_twice_when_sync_races_with_live(self):
+        reader, writer = await self._connect()
+        frame = _companion_frame(7, b"racing")
+        stored, release = asyncio.Event(), asyncio.Event()
+        original = self.store.store
+
+        async def slow_store(packet_type, data):
+            packet_id = await original(packet_type, data)
+            stored.set()
+            await release.wait()
+            return packet_id
+
+        with patch.object(self.store, "store", slow_store):
             await self.companion.send(frame)
-            # Wait for broadcast + store to complete
-            await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=2.0)
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(stored.wait(), timeout=2.0)
+            writer.write(SYNC)  # committed, but not broadcast yet
+            await self._assert_silent(reader)
+            release.set()
+            self.assertEqual(await self._receive(reader), frame)
+        await self._assert_silent(reader)
 
-            stored = await self.store.load_since("new_client")
-            self.assertIn(frame, stored)
-        finally:
-            writer.close()
+    async def test_store_failure_does_not_stop_forwarding(self):
+        reader, writer = await self._connect()
+        frame = _companion_frame(7, b"still live")
+        failing = AsyncMock(side_effect=sqlite3.OperationalError("disk full"))
+        with patch.object(self.store, "store", failing), patch.object(
+            self.store, "next_undelivered", failing
+        ), self.assertLogs("mux", "ERROR"):
+            await self.companion.send(frame)
+            self.assertEqual(await self._receive(reader), frame)
+            await self._sync_reaches_companion(writer)
+        self.assertTrue(self.mux._companion_ready.is_set())
 
-    async def test_sync_next_message_triggers_replay(self):
-        msg = _companion_frame(7, b"missed message")
-        await self.store.store(7, msg)
-
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.listen_port)
-        try:
-            sync_frame = _client_frame(10)  # SYNC_NEXT_MESSAGE = 10
-            writer.write(sync_frame)
-            await writer.drain()
-
-            received = await asyncio.wait_for(
-                read_frame(reader, COMPANION_START), timeout=2.0
-            )
-            self.assertEqual(received, msg)
-        finally:
-            writer.close()
-
-    async def test_sync_only_fires_once_per_connection(self):
-        msg = _companion_frame(7, b"stored")
-        await self.store.store(7, msg)
-
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.listen_port)
-        try:
-            sync_frame = _client_frame(10)
-            writer.write(sync_frame)
-            await writer.drain()
-            await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=2.0)
-
-            # Second SYNC_NEXT_MESSAGE should NOT trigger another replay
-            writer.write(sync_frame)
-            await writer.drain()
-            await asyncio.sleep(0.1)
-
-            # Queue should be empty — no second replay in flight
-            with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=0.3)
-        finally:
-            writer.close()
+    async def test_failed_confirmation_is_retried(self):
+        reader, writer = await self._connect()
+        await self.companion.send(_companion_frame(7, b"live"))
+        await self._receive(reader)
+        failing = AsyncMock(side_effect=sqlite3.OperationalError("locked"))
+        with patch.object(self.store, "mark_delivered", failing), self.assertLogs(
+            "mux", "ERROR"
+        ):
+            await self._sync_reaches_companion(writer)
+        self.assertIsNotNone(await self.store.next_undelivered("127.0.0.1"))
+        await self._sync_reaches_companion(writer)
+        self.assertIsNone(await self.store.next_undelivered("127.0.0.1"))
 
     async def test_non_storable_type_not_persisted(self):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.listen_port)
@@ -666,7 +774,6 @@ class TestMuxStoreAndForward(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(read_frame(reader, COMPANION_START), timeout=2.0)
             await asyncio.sleep(0.05)
 
-            stored = await self.store.load_since("new_client")
-            self.assertNotIn(frame, stored)
+            self.assertIsNone(await self.store.next_undelivered("new_client"))
         finally:
             writer.close()

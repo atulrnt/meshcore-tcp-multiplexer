@@ -9,7 +9,7 @@ python main.py --companion-host 192.168.1.50 --companion-port 5000 --listen-port
 python main.py --companion-host 192.168.1.50 --listen-port 5001 --store messages.db --debug
 ```
 
-All CLI flags have env-var equivalents: `COMPANION_HOST`, `COMPANION_PORT`, `LISTEN_HOST`, `LISTEN_PORT`, `QUEUE_DEPTH`, `STORE`, `DEBUG`.
+All CLI flags have env-var equivalents: `COMPANION_HOST`, `COMPANION_PORT`, `LISTEN_HOST`, `LISTEN_PORT`, `QUEUE_DEPTH`, `STORE`, `STORE_RETENTION`, `DEBUG`.
 
 No dependencies — stdlib only. Python 3.10+ required.
 
@@ -38,7 +38,7 @@ Companion TCP ──read──► _companion_read_loop ──► _broadcast() �
                                                  └──► MessageStore.store() (if STORABLE_TYPES)
 
 _clients ──read──► _handle_client ──► _write_queue ──► _companion_write_loop ──► Companion TCP
-                        └──► SYNC_NEXT_MESSAGE detected ──► _replay_to_client()
+                        └──► SYNC_NEXT_MESSAGE detected ──► _serve_from_store()
 ```
 
 - `_companion_loop` reconnects with exponential backoff (1 s → 30 s)
@@ -49,7 +49,9 @@ _clients ──read──► _handle_client ──► _write_queue ──► _co
 
 Persists packet types 7, 8, 16, 17 (`CONTACT_MSG_RECV` / `CHANNEL_MSG_RECV`, legacy + v3).
 
-Watermark is per client IP (`clients` table). On first `SYNC_NEXT_MESSAGE` from a client, `_replay_to_client` calls `load_since(client_ip)` then `update_client(client_ip)`. Replay only fires once per connection (`synced` flag).
+Deliveries are tracked per client IP (`deliveries` table). `_serve_from_store` answers each `SYNC_NEXT_MESSAGE` with one undelivered message; the request is forwarded to the companion only when nothing is missing.
+
+Messages written to a client stay in `_pending` until it sends another frame, and are only then marked delivered. `_store_lock` keeps "store + write" atomic so a message is not sent both live and from the store. Packets older than `--store-retention` days are purged. Schema changes are versioned with `PRAGMA user_version`.
 
 SQLite uses WAL mode + `asyncio.to_thread` to avoid blocking the event loop. Each sync helper opens its own connection.
 

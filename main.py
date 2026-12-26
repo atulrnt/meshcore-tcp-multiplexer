@@ -1,10 +1,11 @@
 import argparse
 import asyncio
 import logging
+import math
 import os
 
 from mux import MeshCoreMux
-from store import MessageStore
+from store import DEFAULT_RETENTION_DAYS, MessageStore
 from telemetry import MqttPublisher
 
 _TRUTHY = {"1", "true", "yes"}
@@ -54,8 +55,16 @@ def main() -> None:
         help="enable store-and-forward using FILE as the SQLite database "
         "(e.g. --store messages.db). When set, private and channel "
         "messages received from the companion are persisted; clients "
-        "that send SYNC_NEXT_MESSAGE receive any messages they missed "
-        "since their last session before live forwarding resumes.",
+        "that send SYNC_NEXT_MESSAGE receive the messages they missed, "
+        "one per request.",
+    )
+    parser.add_argument(
+        "--store-retention",
+        type=float,
+        default=float(os.environ.get("STORE_RETENTION") or DEFAULT_RETENTION_DAYS),
+        metavar="DAYS",
+        help="delete stored messages older than DAYS days; 0 keeps them forever "
+        f"(default: {DEFAULT_RETENTION_DAYS:g})",
     )
     parser.add_argument(
         "--beacon",
@@ -130,9 +139,20 @@ def main() -> None:
         datefmt="%Y-%m-%dT%H:%M:%S",
     )
 
-    store = MessageStore(args.store) if args.store else None
+    if not (math.isfinite(args.store_retention) and args.store_retention >= 0):
+        parser.error("--store-retention must be a number of days, 0 or more")
+    if args.store and os.path.isdir(args.store):
+        parser.error(
+            f"--store must be a file, but {args.store} is a directory "
+            "(with Docker, mount the parent directory, not the database file)"
+        )
+    store = MessageStore(args.store, args.store_retention) if args.store else None
     if store:
-        logging.getLogger(__name__).info("store-and-forward enabled: %s", args.store)
+        logging.getLogger(__name__).info(
+            "store-and-forward enabled: %s retention=%s",
+            args.store,
+            f"{args.store_retention:g}d" if args.store_retention else "unlimited",
+        )
 
     telemetry_pubkey: bytes | None = None
     if args.save_telemetry:

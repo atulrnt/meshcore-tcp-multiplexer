@@ -1,5 +1,7 @@
+import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -95,8 +97,6 @@ class TestArgParsing(unittest.TestCase):
                     self.assertTrue(mock_run.called)
 
     def test_store_flag_creates_message_store(self):
-        import tempfile
-
         fd, db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         os.unlink(db_path)
@@ -114,3 +114,42 @@ class TestArgParsing(unittest.TestCase):
         finally:
             if os.path.isfile(db_path):
                 os.unlink(db_path)
+
+    def _parse_error(self, *options: str) -> str:
+        import main
+
+        stderr = io.StringIO()
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "sys.argv", ["main.py", *options]
+        ), patch("sys.stderr", stderr), self.assertRaises(SystemExit) as ctx:
+            main.main()
+        self.assertEqual(ctx.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_store_directory_rejected_with_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            error = self._parse_error("--store", directory)
+        self.assertIn("mount the parent directory", error)
+
+    def test_invalid_store_retention_rejected(self):
+        for value in ("-1", "nan", "inf"):
+            with self.subTest(value=value):
+                error = self._parse_error(f"--store-retention={value}")
+                self.assertIn("--store-retention", error)
+
+    def test_store_retention_from_option_env_and_default(self):
+        import main
+
+        cases = (([], {}, 30), ([], {"STORE_RETENTION": "7"}, 7))
+        cases += (([], {"STORE_RETENTION": ""}, 30),)
+        cases += ((["--store-retention", "0"], {"STORE_RETENTION": "7"}, 0),)
+        for options, env, expected in cases:
+            with self.subTest(expected=expected), patch.dict(
+                os.environ, env, clear=True
+            ), patch("sys.argv", ["main.py", "--store", "unused.db", *options]), patch(
+                "main.MessageStore"
+            ) as store, patch(
+                "asyncio.run", side_effect=lambda c: c.close()
+            ):
+                main.main()
+                store.assert_called_once_with("unused.db", expected)
